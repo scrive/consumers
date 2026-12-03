@@ -258,12 +258,17 @@ collectMetrics connSource ConsumerMetrics {..} ConsumerConfig {ccJobsTable, ccCo
     fetchOne runIdentity
   liftBase $ Prom.withLabel jobInfo jobName (`Prom.setGauge` info)
 
-  -- Both counts are range scans on an index on run_at, which the consumer
-  -- needs anyway to reserve jobs. The scheduled count has no reserved_by
-  -- condition, because a reserved job always has run_at in the past: the
-  -- consumer reserves only jobs with run_at <= now and sets run_at together
-  -- with reserved_by = NULL when it releases them. Without a column from the
-  -- heap, the planner can use an index-only scan for it.
+  -- Both counts can use a range scan on an index on run_at, if the jobs
+  -- table has one. The scheduled count has no reserved_by condition,
+  -- because a reserved job always has run_at in the past: the consumer
+  -- reserves only jobs with run_at <= now and sets run_at together with
+  -- reserved_by = NULL when it releases them. This assumes that the clock of
+  -- the application agrees with the clock of the database, because the
+  -- consumer compares run_at with its own time and this query uses now().
+  -- Without a column from the heap, the planner can use an index-only scan
+  -- for the scheduled count. Its cost grows with the number of scheduled
+  -- jobs, and recurring jobs stay scheduled, so a very large table can make
+  -- the collection degrade.
   (overdue, scheduled) <- do
     runSQL_ $
       "SELECT"

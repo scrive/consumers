@@ -58,16 +58,21 @@ main = do
       ConnectionSource connSource = simpleSource connSettings
 
   -- Collect every second, so that the queue gauges follow the table quickly.
+  -- A degraded collection also reruns after one second, so that one slow or
+  -- failed collection does not outlast 'waitFor'.
   metrics <-
     registerConsumerMetrics
-      defaultConsumerMetricsConfig {collectSeconds = 1}
+      defaultConsumerMetricsConfig {collectSeconds = 1, collectDegradeSeconds = 1}
 
   withStdOutLogger $ \logger ->
     runLogT "consumers-metrics-test" logger defaultLogLevel . unTestM $ do
-      withDB connSource createTables
-      jobMetricsTest connSource metrics
-      queueMetricsTest connSource metrics
-      withDB connSource dropTables
+      -- Drop the tables first, in case an aborted run left them behind.
+      -- 'dropTables' skips tables that do not exist.
+      withDB connSource $ dropTables >> createTables
+      ( jobMetricsTest connSource metrics
+          >> queueMetricsTest connSource metrics
+        )
+        `finally` withDB connSource dropTables
   where
     printUsage = do
       prog <- getProgName
@@ -93,19 +98,15 @@ jobMetricsTest connSource metrics = localDomain "job-metrics" $ do
   withConsumer connSource metrics (mkConsumerConfig 20 processJob handleEx) $ do
     waitFor "four jobs reserved" $ \export ->
       sample export "consumers_jobs_reserved_total" [("job_name", jobsTableName)] == Just 4
-    -- The exception job is removed last, so wait for its row to go.
-    waitFor "exception job removed" $ \export ->
-      executionCount export "exception" "none" == Just 1
-
-  export <- liftIO exportText
-  liftIO $ do
-    T.assertEqual "ok mark_processed" (Just 1) $ executionCount export "ok" "mark_processed"
-    T.assertEqual "ok rerun_after" (Just 1) $ executionCount export "ok" "rerun_after"
-    T.assertEqual "failed rerun_at" (Just 1) $ executionCount export "failed" "rerun_at"
-    T.assertEqual "exception none" (Just 1) $ executionCount export "exception" "none"
-    -- Only the failed run and the exception count as failed attempts.
-    T.assertEqual "failed attempts" (Just 2) $
-      sample export "consumers_job_failed_attempts_count" [("job_name", jobsTableName)]
+    -- Each job runs in its own thread, so the metrics of the four jobs can
+    -- arrive in any order. Only the failed run and the exception count as
+    -- failed attempts.
+    waitFor "job metrics" $ \export ->
+      executionCount export "ok" "mark_processed" == Just 1
+        && executionCount export "ok" "rerun_after" == Just 1
+        && executionCount export "failed" "rerun_at" == Just 1
+        && executionCount export "exception" "none" == Just 1
+        && sample export "consumers_job_failed_attempts_count" [("job_name", jobsTableName)] == Just 2
   where
     executionCount export result action =
       sample
@@ -117,10 +118,12 @@ jobMetricsTest connSource metrics = localDomain "job-metrics" $ do
 -- rest in the table.
 queueMetricsTest :: ConnectionSourceM TestM -> ConsumerMetrics -> TestM ()
 queueMetricsTest connSource metrics = localDomain "queue-metrics" $ do
-  -- From the previous test: one processed job (run_at NULL), one rerun after
-  -- an hour and one rerun at a later time. Both reruns count as scheduled.
+  -- Start from an empty table: two jobs scheduled in an hour and three
+  -- overdue jobs.
   withDB connSource $ do
+    runSQL_ "DELETE FROM consumers_metrics_test_jobs"
     now <- currentTime
+    forM_ [0 .. 1 :: Int32] $ \_ -> putJob (addUTCTime 3600 now) 0
     forM_ [0 .. 2 :: Int32] $ \_ -> putJob (addUTCTime (-3600) now) 0
     commit
   -- The job holds until the gate opens. The consumer's cleanup waits for
@@ -157,7 +160,10 @@ withConsumer connSource metrics config action = do
 waitFor :: String -> (T.Text -> Bool) -> TestM ()
 waitFor what predicate = go (100 :: Int)
   where
-    go 0 = liftIO . T.assertFailure $ "timed out waiting for " <> what
+    go 0 = do
+      export <- liftIO exportText
+      liftIO . T.assertFailure $
+        "timed out waiting for " <> what <> ", last export:\n" <> T.unpack export
     go n = do
       export <- liftIO exportText
       if predicate export
