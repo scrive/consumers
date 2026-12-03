@@ -136,11 +136,9 @@ queueMetricsTest connSource metrics = localDomain "queue-metrics" $ do
     waitFor
       "queue gauges"
       ( \export ->
-          and
-            [ sample export "consumers_jobs_overdue" [("job_name", jobsTableName)] == Just 2
-            , sample export "consumers_jobs_scheduled" [("job_name", jobsTableName)] == Just 2
-            , sample export "consumers_job_info" [("job_name", jobsTableName)] == Just 1
-            ]
+          sample export "consumers_jobs_overdue" [("job_name", jobsTableName)] == Just 2
+            && sample export "consumers_jobs_scheduled" [("job_name", jobsTableName)] == Just 2
+            && sample export "consumers_job_info" [("job_name", jobsTableName)] == Just 1
       )
       `finally` liftIO (putMVar gate ())
 
@@ -159,7 +157,7 @@ withConsumer connSource metrics config action = do
 waitFor :: String -> (T.Text -> Bool) -> TestM ()
 waitFor what predicate = go (100 :: Int)
   where
-    go 0 = liftIO $ T.assertFailure $ "timed out waiting for " <> what
+    go 0 = liftIO . T.assertFailure $ "timed out waiting for " <> what
     go n = do
       export <- liftIO exportText
       if predicate export
